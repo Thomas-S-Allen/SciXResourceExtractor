@@ -23,6 +23,14 @@ app.conf.CELERY_QUEUES = (
 )
 
 
+class RequestValidationError(ValueError):
+    """Expected validation failure for one resource request."""
+
+    def __init__(self, message, request):
+        super().__init__(message)
+        self.request = request
+
+
 def _validated_request(request):
     """Return domain input and response metadata for one protobuf request."""
     scix_id = request.scix_id
@@ -30,9 +38,15 @@ def _validated_request(request):
     source_version = request.source_version
 
     if not scix_id.strip() and not bibcode.strip():
-        raise ValueError("a resource request requires scix_id or bibcode")
+        raise RequestValidationError(
+            "a resource request requires scix_id or bibcode",
+            request,
+        )
     if not source_version.strip():
-        raise ValueError("a resource request requires source_version")
+        raise RequestValidationError(
+            "a resource request requires source_version",
+            request,
+        )
 
     record = {
         "body": request.body,
@@ -56,13 +70,8 @@ def _build_response_list(responses, status):
     )
 
 
-@app.task(queue="extract-resources")
-def task_extract_resources(message):
-    """Extract resources from a ``ResourceExtractorRequestList`` message.
-
-    The task intentionally returns its response without forwarding or writing
-    it. Those side effects belong to later pipeline stages.
-    """
+def process_request_list(message):
+    """Validate and process one ``ResourceExtractorRequestList`` message."""
     validated = [_validated_request(request) for request in message.resource_requests]
     responses = []
 
@@ -70,8 +79,46 @@ def task_extract_resources(message):
         resources = extract_resources(record)
         responses.append(dict(metadata, resources=resources))
 
-    logger.info("Extracted resources for %d record(s)", len(responses))
     return _build_response_list(responses, message.status)
+
+
+def _log_response(response):
+    outcome = "matched" if response.resources else "no_match"
+    logger.info(
+        "Resource extraction record identifier=%s source_version=%s "
+        "outcome=%s resource_count=%d",
+        response.scix_id or response.bibcode,
+        response.source_version,
+        outcome,
+        len(response.resources),
+    )
+
+
+def _log_invalid_request(request):
+    logger.info(
+        "Resource extraction record identifier=%s source_version=%s "
+        "outcome=validation_failed resource_count=0",
+        request.scix_id or request.bibcode or "<missing>",
+        request.source_version or "<missing>",
+    )
+
+
+@app.task(queue="extract-resources")
+def task_extract_resources(message):
+    """Extract resources from a ``ResourceExtractorRequestList`` message.
+
+    The task intentionally returns its response without forwarding or writing
+    it. Those side effects belong to later pipeline stages.
+    """
+    try:
+        response = process_request_list(message)
+    except RequestValidationError as error:
+        _log_invalid_request(error.request)
+        raise
+
+    for record in response.resource_responses:
+        _log_response(record)
+    return response
 
 
 if __name__ == "__main__":  # pragma: no cover

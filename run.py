@@ -5,12 +5,17 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 
 from adsmsg import ResourceExtractorRequestList
 from adsputils import load_config, setup_logging
 from google.protobuf.json_format import ParseDict
 
-from resourceextractor.tasks import task_extract_resources
+from resourceextractor.tasks import (
+    RequestValidationError,
+    process_request_list,
+    task_extract_resources,
+)
 
 
 proj_home = os.path.realpath(os.path.dirname(__file__))
@@ -96,18 +101,56 @@ def build_request_message(record, scix_id=None, bibcode=None, source_version=Non
     )
 
 
-def queue_test_record(input_file, scix_id=None, bibcode=None, source_version=None):
-    """Load and enqueue one test record, returning the Celery async result."""
+def request_message_from_file(
+    input_file,
+    scix_id=None,
+    bibcode=None,
+    source_version=None,
+):
+    """Load one stored Fulltext record and build its request message."""
     record = load_fulltext_record(input_file)
-    message = build_request_message(
+    return build_request_message(
         record,
         scix_id=scix_id,
         bibcode=bibcode,
         source_version=source_version,
     )
-    primary_identifier = scix_id or record.get("scix_id") or bibcode or record.get("bibcode")
+
+
+def queue_test_record(input_file, scix_id=None, bibcode=None, source_version=None):
+    """Load and enqueue one test record, returning the Celery async result."""
+    message = request_message_from_file(
+        input_file,
+        scix_id=scix_id,
+        bibcode=bibcode,
+        source_version=source_version,
+    )
+    return _queue_request_message(message)
+
+
+def _queue_request_message(message):
+    """Enqueue an already constructed request message."""
+    request = message.resource_requests[0]
+    primary_identifier = request.scix_id or request.bibcode
     logger.info("Submitting Resource Extractor test record: %s", primary_identifier)
     return task_extract_resources.delay(message)
+
+
+def process_local_record(input_file, scix_id=None, bibcode=None, source_version=None):
+    """Process one test record synchronously without Celery dispatch."""
+    message = request_message_from_file(
+        input_file,
+        scix_id=scix_id,
+        bibcode=bibcode,
+        source_version=source_version,
+    )
+    return process_request_list(message)
+
+
+def response_json(response):
+    """Return deterministic JSON for a Resource Extractor response message."""
+    response_dict = response.toJSON(including_default_value_fields=True)
+    return json.dumps(response_dict, ensure_ascii=False, sort_keys=True)
 
 
 def build_parser():
@@ -125,6 +168,11 @@ def build_parser():
         "--source-version",
         help="Authoritative source version; defaults to a canonical JSON SHA-256",
     )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Process synchronously without a broker and print response JSON",
+    )
     return parser
 
 
@@ -134,12 +182,27 @@ def main(argv=None):
     if not args.scix_id and not args.bibcode:
         parser.error("at least one of --scix-id or --bibcode is required")
 
-    queue_test_record(
-        args.input_file,
-        scix_id=args.scix_id,
-        bibcode=args.bibcode,
-        source_version=args.source_version,
-    )
+    try:
+        message = request_message_from_file(
+            args.input_file,
+            scix_id=args.scix_id,
+            bibcode=args.bibcode,
+            source_version=args.source_version,
+        )
+    except (OSError, ValueError) as error:
+        print("Error: {}".format(error), file=sys.stderr)
+        return 1
+
+    if args.local:
+        try:
+            response = process_request_list(message)
+        except RequestValidationError as error:
+            print("Error: {}".format(error), file=sys.stderr)
+            return 1
+        print(response_json(response))
+    else:
+        result = _queue_request_message(message)
+        print("Submitted task: {}".format(result.id))
     return 0
 
 
